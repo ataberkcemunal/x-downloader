@@ -13,7 +13,7 @@ Files are named `username (Display Name) - text - id`, with ` - 1`, ` - 2` … w
 ## Install
 
 1. Install [Tampermonkey](https://www.tampermonkey.net/).
-2. Open `x-downloader.user.js` in this repository, click **Raw**, and let Tampermonkey install it.
+2. Open `x-downloader.user.js` in this repository, click **Raw**, and let Tampermonkey install it. Tampermonkey then updates it by itself when a new version is published here.
 3. Reload x.com. The first download may ask to allow downloading several files from x.com.
 
 ## Saving into a folder

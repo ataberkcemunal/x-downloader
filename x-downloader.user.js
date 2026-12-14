@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         X Downloader
-// @version      0.1.3
+// @version      0.1.5
 // @description  Adds a download button to posts on X that saves every photo (original size) and video (highest quality), and remembers what was downloaded.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -17,6 +17,8 @@
 // @inject-into  page
 // @run-at       document-start
 // @noframes
+// @updateURL    https://raw.githubusercontent.com/ataberkcemunal/x-downloader/main/x-downloader.user.js
+// @downloadURL  https://raw.githubusercontent.com/ataberkcemunal/x-downloader/main/x-downloader.user.js
 // ==/UserScript==
 /*
  * X Downloader
@@ -47,7 +49,7 @@
 
   const AUTO_START = true;
   /* Set by build.js to the userscript's version. */
-  const VERSION = "0.1.3";
+  const VERSION = "0.1.5";
   const HOST_TAG = "x-downloader";
   const LOG = "[X Downloader]";
   /* X's blue, for buttons whose post has been downloaded. */
