@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         X Downloader
-// @version      0.1.2
+// @version      0.1.3
 // @description  Adds a download button to posts on X that saves every photo (original size) and video (highest quality), and remembers what was downloaded.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -10,6 +10,7 @@
 // @grant        GM_listValues
 // @grant        GM_registerMenuCommand
 // @grant        GM_xmlhttpRequest
+// @grant        GM_download
 // @grant        unsafeWindow
 // @connect      twimg.com
 // @sandbox      raw
@@ -25,18 +26,18 @@
  * the post: photos at their original size, videos and GIFs as the MP4 with the highest bitrate.
  * A post without media of its own saves the media of the post it quotes.
  *
- * On a profile's media tab, "Download all videos" and "Download all photos" in the tab's menu
- * save every video and GIF, or every photo, of the account: into a folder named after it in a
- * folder chosen once (Chrome, Edge), or in ZIP files of about 500 MB each (other browsers):
- * the following pages of the tab are asked for as X's own page asks for them, posts already
+ * On a profile's media tab, "Download all", "Download all videos" and "Download all photos" in
+ * the tab's menu save every photo and/or video of the account, each file an ordinary download,
+ * into a folder named after the account in Downloads (with Tampermonkey's GM_download): the
+ * following pages of the tab are asked for as X's own page asks for them, posts already
  * downloaded are skipped, and a box in the corner shows the progress, with a Stop button.
  *
  * Downloads are remembered: a button whose post has been downloaded turns blue, and "Downloads"
  * in Tampermonkey's menu lists everything that was downloaded, newest first, with a search box.
  *
- * Data: X sends each post's details (with every version of its videos) in its API responses;
- * they are caught as they arrive (fetch and XMLHttpRequest are wrapped) and kept by post id. A
- * post that was loaded before that is looked up with X's embed API (cdn.syndication.twimg.com).
+ * Data: X sends post details and video variants in API responses and in its initial page data.
+ * Those details are kept by post id. A post that was missed is looked up with X's embed API
+ * (cdn.syndication.twimg.com) or on its own page.
  *
  * Every comment is a block comment and every statement ends with a semicolon, so the code still
  * runs when collapsed onto a single line (as a bookmarklet).
@@ -46,7 +47,7 @@
 
   const AUTO_START = true;
   /* Set by build.js to the userscript's version. */
-  const VERSION = "0.1.2";
+  const VERSION = "0.1.3";
   const HOST_TAG = "x-downloader";
   const LOG = "[X Downloader]";
   /* X's blue, for buttons whose post has been downloaded. */
@@ -70,8 +71,10 @@
   const page = typeof unsafeWindow === "object" && unsafeWindow ? unsafeWindow : window;
   const shared = page.__xDownloaderShared || (page.__xDownloaderShared = {
     posts: new Map(),
-    /* Account ids by lower-case username, and X's last request for each media timeline. */
+    /* Account ids and display names by lower-case username, and X's last request for each
+       media timeline. */
     userIds: new Map(),
+    userNames: new Map(),
     timelines: {},
     nativeFetch: page.fetch.bind(page),
     listening: false,
@@ -87,13 +90,14 @@
     if (media.type === "photo") {
       const match = preview.match(/^(.*)\.(jpe?g|png|webp|gif)(?:\?.*)?$/i);
       const url = match ? match[1] + "?format=" + match[2].toLowerCase().replace("jpeg", "jpg") + "&name=orig" : preview;
-      return preview ? { kind: "photo", urls: [url, preview], preview } : null;
+      const ext = match ? match[2].toLowerCase().replace("jpeg", "jpg") : "jpg";
+      return preview ? { kind: "photo", urls: [url, preview], preview, ext } : null;
     }
     if (media.type === "video" || media.type === "animated_gif") {
       const variants = (media.video_info?.variants || [])
         .filter(variant => variant.content_type === "video/mp4" && variant.url)
         .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-      return variants.length ? { kind: media.type === "video" ? "video" : "gif", urls: variants.map(variant => variant.url), preview } : null;
+      return variants.length ? { kind: media.type === "video" ? "video" : "gif", urls: variants.map(variant => variant.url), preview, ext: "mp4" } : null;
     }
     return null;
   }
@@ -102,18 +106,24 @@
      made into { id, user, name, text, posted, media, quoted }. */
   function fromApi(result) {
     if (result?.__typename === "TweetWithVisibilityResults" && result.tweet) result = result.tweet;
-    const legacy = result?.legacy;
-    if (!legacy || !/^\d+$/.test(result.rest_id || "")) return null;
+    if (!/^\d+$/.test(result?.rest_id || "")) return null;
+    const legacy = result.legacy;
+    const details = result.details;
+    if (!legacy && !details && !result.media_entities2) return null;
     const user = result.core?.user_results?.result || {};
     const screenName = user.core?.screen_name || user.legacy?.screen_name;
     if (screenName && /^\d+$/.test(user.rest_id || "")) shared.userIds.set(screenName.toLowerCase(), user.rest_id);
-    const media = (legacy.extended_entities?.media || legacy.entities?.media || []).map(normalizeMedia).filter(Boolean);
+    const displayName = user.core?.name || user.legacy?.name;
+    if (screenName && displayName) shared.userNames.set(screenName.toLowerCase(), displayName);
+    const entities = result.media_entities2?.length
+      ? result.media_entities2 : legacy?.extended_entities?.media || legacy?.entities?.media || [];
+    const media = entities.map(normalizeMedia).filter(Boolean);
     return {
       id: result.rest_id,
       user: user.core?.screen_name || user.legacy?.screen_name || "",
       name: user.core?.name || user.legacy?.name || "",
-      text: result.note_tweet?.note_tweet_results?.result?.text || legacy.full_text || "",
-      posted: Date.parse(legacy.created_at) || null,
+      text: result.note_tweet?.note_tweet_results?.result?.text || details?.full_text || legacy?.full_text || "",
+      posted: details?.created_at_ms || Date.parse(legacy?.created_at) || null,
       media,
       quoted: result.quoted_status_result?.result ? fromApi(result.quoted_status_result.result) : null,
     };
@@ -145,7 +155,8 @@
      posts of the response itself, in order, without the posts they quote or repost. */
   function collectPosts(value, depth = 0, found = null) {
     if (!value || typeof value !== "object" || depth > 40) return;
-    if (value.__typename === "Tweet" || value.__typename === "TweetWithVisibilityResults" || value.legacy && value.rest_id) {
+    if (value.__typename === "Tweet" || value.__typename === "TweetWithVisibilityResults" ||
+        value.rest_id && (value.legacy || value.media_entities2)) {
       const post = fromApi(value);
       if (post) {
         keep(post);
@@ -161,6 +172,36 @@
     try {
       collectPosts(JSON.parse(text));
     } catch (ignored) {}
+  }
+
+  /* X streams Relay results as JSON inside quoted strings in inline scripts. Decode those
+     strings as data, including when looking up a post on its own page. */
+  function collectPageData(text) {
+    for (const match of text.matchAll(/kind:\s*"Result\.Ok"\s*,\s*value:\s*("(?:[^"\\]|\\.)*")/g)) {
+      try {
+        collectText(JSON.parse(match[1]));
+      } catch (ignored) {}
+    }
+  }
+
+  /* X removes its inline scripts as soon as they run. The insertion records retain those
+     nodes until the observer can read them. */
+  function listenForPageData() {
+    for (const script of document.querySelectorAll("script")) collectPageData(script.textContent);
+    if (document.readyState !== "loading") return;
+    const readScripts = records => {
+      for (const record of records) {
+        for (const node of record.addedNodes) {
+          if (node.nodeName === "SCRIPT") collectPageData(node.textContent);
+        }
+      }
+    };
+    const observer = new MutationObserver(readScripts);
+    observer.observe(document, { childList: true, subtree: true });
+    document.addEventListener("DOMContentLoaded", () => {
+      readScripts(observer.takeRecords());
+      observer.disconnect();
+    }, { once: true });
   }
 
   const isApiUrl = url => /\/i\/api\/|\/graphql\/|api\.(x|twitter)\.com/.test(String(url || ""));
@@ -185,11 +226,12 @@
   function startListening() {
     if (shared.listening) return;
     shared.listening = true;
+    listenForPageData();
 
     const pageFetch = page.fetch;
     page.fetch = function (input, init) {
       const result = pageFetch.apply(this, arguments);
-      const url = typeof input === "string" ? input : input?.url;
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input?.url;
       if (isApiUrl(url)) {
         try {
           if (timelineOf(url)) rememberTimeline(url, init?.headers || input?.headers);
@@ -227,9 +269,9 @@
   /* The token X's embeds send with a post's id. */
   const embedToken = id => (Number(id) / 1e15 * Math.PI).toString(36).replace(/(0+|\.)/g, "");
 
-  /* A post's details: the kept ones, or X's embed API. */
+  /* A post's details: the kept ones, X's embed API, or the post's own page. */
   async function postFor(id) {
-    if (posts.get(id)?.media.length || posts.get(id)?.quoted?.media.length) return posts.get(id);
+    if (mediaOf(posts.get(id)).media.length) return posts.get(id);
     const url = "https://cdn.syndication.twimg.com/tweet-result?id=" + id + "&lang=en&token=" + embedToken(id);
     try {
       const blob = await fetchFile(url, { kind: "json" });
@@ -237,8 +279,17 @@
     } catch (error) {
       console.warn(LOG, "embed API failed", error);
     }
-    if (posts.has(id)) return posts.get(id);
-    throw new Error("Couldn't find this post's details. Scroll it out of view and back, or reload the page, and try again.");
+    if (!mediaOf(posts.get(id)).media.length) {
+      try {
+        const detail = new URL("/i/status/" + id, location.href);
+        const response = await shared.nativeFetch(detail.href, { credentials: "same-origin" });
+        if (!response.ok) throw new Error("HTTP " + response.status);
+        collectPageData(await response.text());
+      } catch (error) {
+        console.warn(LOG, "post page lookup failed", error);
+      }
+    }
+    return posts.get(id);
   }
 
   /* The photos and videos to save for a post: its own, or the quoted post's. */
@@ -440,7 +491,7 @@
      with the progress of the whole. Returns what to remember about the post. */
   async function downloadPost(id, onProgress) {
     const { post, media } = mediaOf(await postFor(id));
-    if (!media.length) throw new Error("This post has no photos or videos to download.");
+    if (!media.length) throw new Error("X didn't provide a downloadable photo or MP4 for this post.");
     return saveMedia(post, media, onProgress);
   }
 
@@ -486,99 +537,63 @@
     return describePost(post, media);
   }
 
-  /* ---------- ZIP files ---------- */
+  /* ---------- Into a folder ---------- */
 
-  /* A ZIP file without compression (photos and videos are compressed already), written by hand:
-     a local header before each file, a central directory after them. Names are UTF-8. Each part
-     stays far below 4 GB, so the plain (not ZIP64) format is enough. */
-  const CRC_TABLE = (() => {
-    const table = new Uint32Array(256);
-    for (let n = 0; n < 256; n++) {
-      let c = n;
-      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ c >>> 1 : c >>> 1;
-      table[n] = c >>> 0;
-    }
-    return table;
-  })();
+  /* A page can't choose a folder for what it downloads, but Tampermonkey's GM_download can: in
+     its "Browser API" download mode, a name like "NASA/photo.jpg" goes into a folder "NASA" in
+     Downloads (in its other modes the folder becomes part of the file's name). Each file is
+     downloaded by Tampermonkey itself, straight from X's servers, as ordinary downloads. */
+  const canUseFolders = () => typeof GM_download === "function";
 
-  function crc32(bytes) {
-    let crc = 0xffffffff;
-    for (let index = 0; index < bytes.length; index++) crc = CRC_TABLE[(crc ^ bytes[index]) & 0xff] ^ crc >>> 8;
-    return (crc ^ 0xffffffff) >>> 0;
+  /* Errors that mean Tampermonkey isn't set up to save files this way: no file would be saved,
+     so the run stops and says how to set it up. */
+  const SETUP_ERRORS = ["not_enabled", "not_whitelisted", "not_permitted", "not_supported"];
+
+  function gmDownload(url, name, onProgress) {
+    return new Promise((resolve, reject) => GM_download({
+      url,
+      name,
+      saveAs: false,
+      onload: () => resolve(),
+      onprogress: event => {
+        if (event?.lengthComputable && event.total) onProgress?.(event.loaded / event.total);
+      },
+      onerror: event => reject(Object.assign(new Error(event?.error || "download failed"), { code: event?.error, details: event?.details })),
+      ontimeout: () => reject(new Error("timed out")),
+    }));
   }
 
-  /* Time and date in the format ZIP keeps them (local time, two-second steps). */
-  function dosTime(date) {
-    return {
-      time: date.getHours() << 11 | date.getMinutes() << 5 | Math.floor(date.getSeconds() / 2),
-      date: Math.max(0, date.getFullYear() - 1980) << 9 | date.getMonth() + 1 << 5 | date.getDate(),
-    };
-  }
-
-  function makeZip() {
-    const entries = [];
-    let size = 0;
-    const names = new Set();
-    return {
-      get size() {
-        return size;
-      },
-      get count() {
-        return entries.length;
-      },
-      /* Adds a file; a name already used gets " (2)", " (3)" … before its extension. */
-      async add(name, blob, when = new Date()) {
-        let unique = name;
-        for (let n = 2; names.has(unique); n++) unique = name.replace(/(\.[^.]*)?$/, " (" + n + ")$1");
-        names.add(unique);
-        const bytes = new Uint8Array(await blob.arrayBuffer());
-        entries.push({ name: new TextEncoder().encode(unique), blob, crc: crc32(bytes), length: bytes.length, ...dosTime(when) });
-        size += bytes.length;
-      },
-      toBlob() {
-        const parts = [];
-        const central = [];
-        let offset = 0;
-        for (const entry of entries) {
-          const local = new DataView(new ArrayBuffer(30));
-          local.setUint32(0, 0x04034b50, true);
-          local.setUint16(4, 20, true);
-          local.setUint16(6, 0x0800, true);
-          local.setUint16(8, 0, true);
-          local.setUint16(10, entry.time, true);
-          local.setUint16(12, entry.date, true);
-          local.setUint32(14, entry.crc, true);
-          local.setUint32(18, entry.length, true);
-          local.setUint32(22, entry.length, true);
-          local.setUint16(26, entry.name.length, true);
-          local.setUint16(28, 0, true);
-          parts.push(local.buffer, entry.name, entry.blob);
-          const header = new DataView(new ArrayBuffer(46));
-          header.setUint32(0, 0x02014b50, true);
-          header.setUint16(4, 20, true);
-          header.setUint16(6, 20, true);
-          header.setUint16(8, 0x0800, true);
-          header.setUint16(10, 0, true);
-          header.setUint16(12, entry.time, true);
-          header.setUint16(14, entry.date, true);
-          header.setUint32(16, entry.crc, true);
-          header.setUint32(20, entry.length, true);
-          header.setUint32(24, entry.length, true);
-          header.setUint16(28, entry.name.length, true);
-          header.setUint32(42, offset, true);
-          central.push(header.buffer, entry.name);
-          offset += 30 + entry.name.length + entry.length;
+  /* Saves some of a post's photos and videos into a folder in Downloads, each its own file, named
+     as the post's button names them; the best address first, the next one if it fails. */
+  async function saveToFolder(folder, post, media, onProgress) {
+    for (let index = 0; index < media.length; index++) {
+      const item = media[index];
+      const place = post.media.indexOf(item);
+      const number = post.media.length > 1 ? " - " + (place + 1) : "";
+      const name = folder + "/" + fileBase(post) + number + "." + item.ext;
+      const failures = [];
+      let saved = false;
+      for (const url of item.urls) {
+        try {
+          await gmDownload(url, name, fraction => onProgress?.((index + fraction) / media.length));
+          saved = true;
+          break;
+        } catch (error) {
+          if (SETUP_ERRORS.includes(error.code)) {
+            throw Object.assign(new Error("Tampermonkey didn't save the file (" + error.code + "). In Tampermonkey's settings, " +
+              "set \"Config mode\" to Advanced, then under Downloads set \"Download Mode\" to \"Browser API\", allow it to " +
+              "manage downloads, and make sure .jpg, .png and .mp4 are in its whitelist. Then try again."), { setup: true });
+          }
+          failures.push(new URL(url).pathname + ": " + error.message);
         }
-        const centralSize = central.reduce((total, part) => total + part.byteLength, 0);
-        const end = new DataView(new ArrayBuffer(22));
-        end.setUint32(0, 0x06054b50, true);
-        end.setUint16(8, entries.length, true);
-        end.setUint16(10, entries.length, true);
-        end.setUint32(12, centralSize, true);
-        end.setUint32(16, offset, true);
-        return new Blob([...parts, ...central, end.buffer], { type: "application/zip" });
-      },
-    };
+      }
+      if (!saved) {
+        console.warn(LOG, "every address failed", failures);
+        throw new Error("Couldn't download " + name + ".");
+      }
+      onProgress?.((index + 1) / media.length);
+      if (index < media.length - 1) await wait(150);
+    }
   }
 
   /* ---------- Buttons ---------- */
@@ -615,7 +630,7 @@
      background that spills around it on hover. The icon's size and colour, and the space before
      it, are copied from the Share button it follows. */
   const BUTTON_CSS = [
-    ":host{all:initial;display:flex;align-items:center;flex:0 0 auto;margin-left:var(--gap,12px)}",
+    ":host{all:initial;display:flex;align-items:center;justify-content:center;flex:0 0 auto;width:var(--box,auto);height:var(--box,auto);margin-left:var(--gap,12px)}",
     "button{all:unset;box-sizing:border-box;position:relative;width:var(--icon,19px);height:var(--icon,19px);",
     "display:grid;place-items:center;cursor:pointer;color:var(--fg,rgb(113,118,123));transition:color .15s}",
     "button::before{content:'';position:absolute;inset:var(--halo,-8px);border-radius:999px;transition:background .15s}",
@@ -630,15 +645,44 @@
     ".percent{position:relative;font:700 9px/1 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;white-space:nowrap}",
   ].join("");
 
-  /* The icon size and colour of X's Share button (the last in the bar), the space between it and
-     Bookmark before it, and how far its hover circle spills around the icon. */
-  function barStyle(bar) {
+  /* Where the button sits in the action bar: right after Share (in X's newer layout Bookmark and
+     Share share a flex container at the end of the bar; in the older layout Share is a direct
+     child). */
+  function barTarget(bar) {
+    const share = bar.querySelector('[data-engagement-action="share"]');
+    if (share?.parentElement) return { container: share.parentElement, share };
+    return { container: bar, share: null };
+  }
+
+  /* The icon size and colour of X's Share button, the space before it, and how far its hover
+     circle spills around the icon. */
+  function barStyle(bar, shareEl) {
+    const px = value => Math.round(value * 100) / 100 + "px";
+    const style = {};
+    if (shareEl) {
+      const svg = shareEl.querySelector("svg");
+      const shareBox = shareEl.getBoundingClientRect();
+      if (shareBox.width >= 24 && shareBox.width <= 56) {
+        style.box = px(shareBox.width);
+        style.gap = "0px";
+      }
+      if (svg) {
+        style.fg = getComputedStyle(svg).color;
+        const box = svg.getBoundingClientRect();
+        if (box.width >= 12 && box.width <= 32) {
+          style.icon = px(box.width);
+          if (shareBox.width > box.width) {
+            const spill = (shareBox.width - box.width) / 2;
+            if (spill > 0 && spill < 20) style.halo = px(-spill);
+          }
+        }
+      }
+      return style;
+    }
     const items = [...bar.children].filter(child => child.tagName !== HOST_TAG.toUpperCase());
     const share = items[items.length - 1];
     const before = items[items.length - 2];
     const svg = share?.querySelector("svg");
-    const px = value => Math.round(value * 100) / 100 + "px";
-    const style = {};
     if (svg) {
       style.fg = getComputedStyle(svg).color;
       const box = svg.getBoundingClientRect();
@@ -657,13 +701,13 @@
   }
 
   /* The button for one post: downloads every photo and video, and is blue once that's done. */
-  function makeHost(id, bar) {
+  function makeHost(id, bar, share) {
     const host = document.createElement(HOST_TAG);
     host.dataset.id = id;
     const root = host.attachShadow({ mode: "open" });
     const style = document.createElement("style");
     style.textContent = BUTTON_CSS;
-    const look = barStyle(bar);
+    const look = barStyle(bar, share);
     for (const [name, value] of Object.entries(look)) if (value) host.style.setProperty("--" + name, value);
     const button = document.createElement("button");
     button.type = "button";
@@ -733,19 +777,43 @@
     }
   }
 
-  const MEDIA_IN_PAGE = '[data-testid="tweetPhoto"], [data-testid="videoPlayer"], [data-testid="videoComponent"], ' +
-    '[data-testid="previewInterstitial"], [data-testid="tweetGif"]';
+  const MEDIA_IN_PAGE = [
+    '[data-testid="tweetPhoto"]',
+    '[data-testid="videoPlayer"]',
+    '[data-testid="videoComponent"]',
+    '[data-testid="previewInterstitial"]',
+    '[data-testid="tweetGif"]',
+    "video",
+    'img[src*="pbs.twimg.com/media/"]',
+    'img[src*="pbs.twimg.com/ext_tw_video_thumb/"]',
+    'img[src*="pbs.twimg.com/amplify_video_thumb/"]',
+    'img[src*="pbs.twimg.com/tweet_video_thumb/"]',
+    'a[href^="/"][href*="/status/"][href*="/photo/"]',
+    'a[href^="/"][href*="/status/"][href*="/video/"]',
+  ].join(", ");
 
-  /* The id of the post an article shows: the link around its time, outside the quoted post (a
-     box with role "link"). On a post's own page the main post has no such link in some layouts,
-     so the address names it. */
+  /* The id of the post an article shows: its wrapper's data-href (X's newer layout), the link
+     around its time (older layout), or a direct status link outside any quoted post. On a post's
+     own page the main post may have none of those, so the address names it. */
   function idOfArticle(article) {
+    const outer = article.closest('[role="article"][data-href*="/status/"]');
+    const outerId = outer?.getAttribute("data-href")?.match(/\/status\/(\d+)/)?.[1];
+    if (outerId) return outerId;
     for (const time of article.querySelectorAll("time")) {
       if (time.closest("article") !== article || time.closest('div[role="link"]')) continue;
       const id = time.closest('a[href*="/status/"]')?.getAttribute("href")?.match(/\/status\/(\d+)/)?.[1];
       if (id) return id;
     }
-    if (article.getAttribute("tabindex") === "-1") return location.pathname.match(/\/status\/(\d+)/)?.[1] || null;
+    const outerHref = article.closest('[data-href*="/status/"]');
+    for (const link of article.querySelectorAll('a[href*="/status/"]')) {
+      if (link.closest("article") !== article || link.closest('div[role="link"]')) continue;
+      if (link.closest('[data-href*="/status/"]') !== outerHref) continue;
+      const id = link.getAttribute("href")?.match(/\/status\/(\d+)\/?$/)?.[1];
+      if (id) return id;
+    }
+    if (article.getAttribute("tabindex") === "-1" || !article.closest('[role="article"]')) {
+      return location.pathname.match(/\/status\/(\d+)/)?.[1] || null;
+    }
     return null;
   }
 
@@ -758,7 +826,8 @@
 
   /* The action bar of a post: the group that holds its Reply and Like buttons. */
   function barOf(article) {
-    const reply = [...article.querySelectorAll('[data-testid="reply"]')].find(element => element.closest("article") === article);
+    const reply = [...article.querySelectorAll('[data-testid="reply"], [data-engagement-action="reply"]')]
+      .find(element => element.closest("article") === article);
     return reply?.closest('[role="group"]') || null;
   }
 
@@ -792,7 +861,7 @@
      address and headers, with the next cursor). When X says to slow down (429), waits until it
      allows more. */
   async function timelinePage(run, cursor, update) {
-    const template = shared.timelines[run.kind === "photo" ? "UserPhotoTimeline" : "UserVideoTimeline"] || shared.timelines.UserMedia;
+    const template = shared.timelines[TIMELINE_OF[run.pass]] || shared.timelines.UserMedia;
     if (!template) throw new Error("Couldn't find X's list of posts. Reload the page and try again.");
     const url = new URL(template.url);
     const variables = JSON.parse(url.searchParams.get("variables") || "{}");
@@ -822,170 +891,83 @@
     }
   }
 
-  /* A ZIP part is saved once its files reach this size, so a run never holds more than about
-     this much in memory, and a stopped or failed run keeps what was saved before. */
-  const PART_SIZE = 500 * 1024 * 1024;
-
-  /* The run in progress: { user, kind, folder, saved, skipped, failed, part, partSize, stopped,
-     done, note }. One at a time. */
+  /* The run in progress: { user, kind ("all", "photo" or "video"), pass (the kind being
+     downloaded now), folder, saved, skipped, failed, stopped, done, note }. One at a time. */
   let bulk = null;
 
-  /* The folder runs save into is chosen once (the chooser opens in Downloads) and remembered,
-     as a handle kept in x.com's IndexedDB: Tampermonkey's storage can't hold one. */
-  const FOLDER_DB = "xDownloader";
-  async function folderStore(mode, action) {
-    const open = indexedDB.open(FOLDER_DB, 1);
-    open.onupgradeneeded = () => open.result.createObjectStore("handles");
-    const db = await new Promise((resolve, reject) => {
-      open.onsuccess = () => resolve(open.result);
-      open.onerror = () => reject(open.error);
-    });
-    try {
-      const request = action(db.transaction("handles", mode).objectStore("handles"));
-      return await new Promise((resolve, reject) => {
-        request.onsuccess = () => resolve(request.result);
-        request.onerror = () => reject(request.error);
-      });
-    } finally {
-      db.close();
-    }
-  }
-  const savedFolder = () => folderStore("readonly", store => store.get("folder")).catch(() => null);
-  const saveFolder = handle => folderStore("readwrite", store => store.put(handle, "folder")).catch(error =>
-    console.warn(LOG, "couldn't remember the folder", error));
-  const forgetFolder = () => folderStore("readwrite", store => store.delete("folder")).catch(() => {});
+  const TIMELINE_OF = { photo: "UserPhotoTimeline", video: "UserVideoTimeline" };
 
-  /* Where a run saves, when the browser can write to a folder (Chrome, Edge): in the folder
-     chosen once (Downloads, say), a folder named after the account, "NASA". The browser asks
-     again for leave to write there when it has forgotten it (it can be told to allow it on every
-     visit). Returns null when the browser can't write to a folder, or the chooser couldn't
-     open: then the run makes ZIP files. Throws an AbortError when the user says no. */
-  async function chooseFolder(user, kind) {
-    if (typeof page.showDirectoryPicker !== "function") return null;
-    const noun = kind === "photo" ? "photo" : "video";
-    let parent = await savedFolder();
-    if (parent) {
-      try {
-        let state = await parent.queryPermission({ mode: "readwrite" });
-        if (state !== "granted") state = await parent.requestPermission({ mode: "readwrite" });
-        if (state !== "granted") parent = null;
-      } catch (error) {
-        console.warn(LOG, "couldn't use the remembered folder", error);
-        parent = null;
-      }
-    }
-    if (parent) {
-      if (!confirm("Download every " + noun + " of @" + user + " into " + parent.name + "/" + user + "?\n\n" +
-        "Posts you already downloaded are skipped. (Another folder: \"Change download folder\" in Tampermonkey's menu.)")) {
-        throw new DOMException("Cancelled", "AbortError");
-      }
-    } else {
-      try {
-        parent = await page.showDirectoryPicker({ id: "x-downloader", mode: "readwrite", startIn: "downloads" });
-      } catch (error) {
-        if (error?.name === "AbortError") throw error;
-        console.warn(LOG, "couldn't open the folder chooser, making ZIP files instead", error);
-        return null;
-      }
-      await saveFolder(parent);
-    }
-    try {
-      const folder = await parent.getDirectoryHandle(user, { create: true });
-      folder.parentName = parent.name;
-      return folder;
-    } catch (error) {
-      /* The remembered folder was moved or deleted: it is chosen again next time. */
-      await forgetFolder();
-      throw new Error("Couldn't write to the folder " + parent.name + " (" + error.message + "). Choose it again on the next try.");
-    }
+  /* Shows that half of a profile's media tab, as X's own menu item does: X's router follows the
+     address. X then asks for that list, so its request is known. Waits for that (10 s at most). */
+  async function showMediaTab(user, kind) {
+    const since = Date.now();
+    page.history.pushState(page.history.state, "", "/" + user + "/media" + (kind === "photo" ? "?filter=photo" : ""));
+    page.dispatchEvent(new PopStateEvent("popstate", { state: page.history.state }));
+    for (let waited = 0; waited < 10000 && !(shared.timelines[TIMELINE_OF[kind]]?.at >= since); waited += 200) await wait(200);
   }
 
-  /* Writes a file into a folder, replacing one of the same name (the same photo or video, from
-     an earlier run whose download was forgotten). */
-  async function writeFile(folder, name, blob) {
-    const handle = await folder.getFileHandle(name, { create: true });
-    const writable = await handle.createWritable();
-    try {
-      await writable.write(blob);
-      await writable.close();
-    } catch (error) {
-      await writable.abort?.().catch(() => {});
-      throw error;
-    }
-  }
+  /* The folder of an account's downloads: "username (Display Name)", as files are named; just
+     the username when the display name is missing or the same. */
+  const folderName = user => ownerName(user, shared.userNames.get(user.toLowerCase()));
 
-  /* Saves the photos (kind "photo") or the videos and GIFs ("video") of every post in a
-     profile's media tab, newest first, page by page: into `folder` when there is one, each
-     file as it comes, otherwise in ZIP files of about PART_SIZE each ("NASA - photos -
-     2026-11-23 - 1.zip"). A post whose photos or videos were already downloaded (or the whole
-     post, with its button) is skipped; a post counts as downloaded once its files are in the
-     folder, or once the ZIP part that holds them has been saved. */
-  async function downloadAll(user, kind, update, folder = null) {
-    const run = bulk = { user, kind, folder: folder ? folder.parentName + "/" + folder.name : "", saved: 0, skipped: 0, failed: 0, part: 1, partSize: 0,
-      stopped: false, done: false, note: "" };
+  /* Saves the photos ("photo"), the videos and GIFs ("video"), or both ("all": the photos, then
+     the videos) of every post in a profile's media tab, newest first, page by page, each file as
+     an ordinary download: into a folder named after the account in Downloads ("NASA/…",
+     "username (Display Name)/…") when
+     Tampermonkey can, otherwise straight into Downloads. A post whose photos or videos were
+     already downloaded (or the whole post, with its button) is skipped. */
+  async function downloadAll(user, kind, update) {
+    const folder = canUseFolders() ? folderName(user) : "";
+    const run = bulk = { user, kind, pass: null, folder, saved: 0, skipped: 0, failed: 0, stopped: false, done: false, note: "" };
     update(run);
-    const key = (kind === "photo" ? "p:" : "v:");
-    const day = new Date().toISOString().slice(0, 10);
-    const seen = new Set();
-    let zip = makeZip();
-    let pending = [];
-    const flush = () => {
-      if (!zip.count) return;
-      saveBlob(zip.toBlob(), user + " - " + kind + "s - " + day + " - " + run.part + ".zip");
-      for (const { id, details } of pending) markDownloaded(key + id, details);
-      run.saved += pending.length;
-      pending = [];
-      zip = makeZip();
-      run.part++;
-      run.partSize = 0;
-      update(run);
-    };
-    let cursor = null;
-    let empty = 0;
     try {
-      while (!run.stopped) {
-        const found = [];
-        const json = await timelinePage(run, cursor, update);
-        collectPosts(json, 0, found);
-        const fresh = found.filter(post => !seen.has(post.id));
-        for (const post of fresh) seen.add(post.id);
-        for (const post of fresh) {
-          if (run.stopped) break;
-          const media = post.media.filter(item => kind === "photo" ? item.kind === "photo" : item.kind !== "photo");
-          if (!media.length) continue;
-          if (isDownloaded("t:" + post.id) || isDownloaded(key + post.id)) {
-            run.skipped++;
-            update(run);
-            continue;
-          }
-          try {
-            const files = await fetchFiles(post, media);
-            if (folder) {
-              for (const file of files) await writeFile(folder, file.name, file.blob);
+      for (const pass of kind === "all" ? ["photo", "video"] : [kind]) {
+        if (run.stopped) break;
+        run.pass = pass;
+        update(run);
+        /* The page shows what is being downloaded, while it still shows this profile; it must
+           when X's request for that list isn't known yet. */
+        if (!shared.timelines[TIMELINE_OF[pass]] || mediaTabUser() === user && mediaTabKind() !== pass) await showMediaTab(user, pass);
+        const key = pass === "photo" ? "p:" : "v:";
+        const seen = new Set();
+        let cursor = null;
+        let empty = 0;
+        while (!run.stopped) {
+          const found = [];
+          const json = await timelinePage(run, cursor, update);
+          collectPosts(json, 0, found);
+          const fresh = found.filter(post => !seen.has(post.id));
+          for (const post of fresh) seen.add(post.id);
+          for (const post of fresh) {
+            if (run.stopped) break;
+            const media = post.media.filter(item => pass === "photo" ? item.kind === "photo" : item.kind !== "photo");
+            if (!media.length) continue;
+            if (isDownloaded("t:" + post.id) || isDownloaded(key + post.id)) {
+              run.skipped++;
+              update(run);
+              continue;
+            }
+            try {
+              if (folder) await saveToFolder(folder, post, media);
+              else await saveMedia(post, media);
               markDownloaded(key + post.id, describePost(post, media));
               run.saved++;
-            } else {
-              const when = post.posted ? new Date(post.posted) : new Date();
-              for (const file of files) await zip.add(file.name, file.blob, when);
-              pending.push({ id: post.id, details: describePost(post, media) });
+            } catch (error) {
+              if (error.setup) throw error;
+              run.failed++;
+              console.warn(LOG, "couldn't download post " + post.id, error);
             }
-          } catch (error) {
-            run.failed++;
-            console.warn(LOG, "couldn't download post " + post.id, error);
+            update(run);
+            await wait(200);
           }
-          run.partSize = zip.size;
-          update(run);
-          if (zip.size >= PART_SIZE) flush();
+          /* The end: no next page, or pages with nothing new. */
+          const next = bottomCursor(json);
+          empty = fresh.length ? 0 : empty + 1;
+          if (!next || next === cursor || empty >= 2) break;
+          cursor = next;
         }
-        /* The end: no next page, or pages with nothing new. */
-        const next = bottomCursor(json);
-        empty = fresh.length ? 0 : empty + 1;
-        if (!next || next === cursor || empty >= 2) break;
-        cursor = next;
       }
     } finally {
-      /* Whatever was collected is saved, also when stopped or after an error. */
-      flush();
       run.done = true;
       bulk = null;
       update(run);
@@ -999,41 +981,30 @@
     if (run) showProgress(run);
   }
 
-  /* Starts downloading every photo or video of an account, or stops it when it is running.
-     `before` (when given) runs once the start is confirmed: the menu uses it to show that half
-     of the tab first. */
+  const NOUNS = { all: "photo and video", photo: "photo", video: "video and GIF" };
+
+  /* Starts downloading every photo and/or video of an account, or stops it when it is running.
+     `before` runs once that is decided (with true when a run starts): the menu closes itself. */
   async function toggleBulk(user, kind, before = null) {
-    const noun = kind === "photo" ? "photo" : "video";
     if (bulk) {
       if (bulk.user === user && bulk.kind === kind) {
         bulk.stopped = true;
         updateBulk();
       } else {
-        alert("Already downloading every " + (bulk.kind === "photo" ? "photo" : "video") + " of @" + bulk.user + ". Stop that first.");
+        alert("Already downloading every " + NOUNS[bulk.kind] + " of @" + bulk.user + ". Stop that first.");
       }
       before?.(false);
       return;
     }
-    /* Choosing the folder (or saying yes to the remembered one) is the go-ahead; without one
-       (another browser), a question about ZIP files is. The folder comes first: the browser
-       opens its chooser, or asks for leave to write, only right after the click. */
-    let folder = null;
-    try {
-      folder = await chooseFolder(user, kind);
-    } catch (error) {
-      if (error?.name !== "AbortError") alert(error?.message || "Couldn't use that folder.");
+    const where = canUseFolders() ? "into the folder Downloads/" + folderName(user) : "into Downloads";
+    if (!confirm("Download every " + NOUNS[kind] + " of @" + user + " " + where + "?\n\nPosts you already downloaded are skipped.")) {
       before?.(false);
       return;
     }
-    if (!folder && !confirm("Download every " + noun + " of @" + user + "?\n\nThey are saved in ZIP files of about " +
-      Math.round(PART_SIZE / 1024 / 1024) + " MB each. Posts you already downloaded are skipped.")) {
-      before?.(false);
-      return;
-    }
+    before?.(true);
     let run = null;
     try {
-      await before?.(true);
-      run = await downloadAll(user, kind, current => updateBulk(current || bulk), folder);
+      run = await downloadAll(user, kind, current => updateBulk(current || bulk));
     } catch (error) {
       console.error(LOG, error);
       alert(error?.message || "Download failed.");
@@ -1066,8 +1037,6 @@
     ".close:hover{background:rgba(255,255,255,.1);color:#fff}",
   ].join("");
 
-  const megabytes = bytes => (bytes / 1024 / 1024).toFixed(bytes < 10 * 1024 * 1024 ? 1 : 0) + " MB";
-
   /* A box in the corner while a run goes on (it stays when leaving the profile), with a Stop
      button; once the run ends it says what was saved, and goes away after a while. */
   function showProgress(run) {
@@ -1085,7 +1054,7 @@
     clearTimeout(host.hideTimer);
     const box = host.shadowRoot.lastElementChild;
     box.className = "box" + (run.done ? "" : " running");
-    const noun = run.kind === "photo" ? "photos" : "videos";
+    const noun = { all: "photos and videos", photo: "photos", video: "videos" }[run.kind];
     const element = (tag, className, text) => {
       const node = document.createElement(tag);
       node.className = className;
@@ -1102,12 +1071,12 @@
     if (run.skipped) counts.push(run.skipped + " already downloaded");
     if (run.failed) counts.push(run.failed + " failed");
     main.append(element("div", "line", counts.join(" · ")));
-    if (run.folder) main.append(element("div", "line", "Into " + run.folder));
-    else if (!run.done) main.append(element("div", "line", "ZIP part " + run.part + ": " + megabytes(run.partSize)));
+    if (run.kind === "all" && !run.done && run.pass) main.append(element("div", "line", "Now: " + run.pass + "s"));
+    main.append(element("div", "line", run.folder ? "Into Downloads/" + run.folder : "Into Downloads"));
     if (run.note) main.append(element("div", "note", run.note));
     const button = run.done ? element("button", "close", "×") : element("button", "stop", "Stop");
     button.type = "button";
-    button.title = run.done ? "Close" : "Stop (what was collected is saved)";
+    button.title = run.done ? "Close" : "Stop (what was downloaded stays)";
     button.setAttribute("aria-label", button.title);
     button.addEventListener("click", () => {
       if (run.done) host.remove();
@@ -1122,18 +1091,19 @@
     if (run.done) host.hideTimer = setTimeout(() => host.remove(), 15000);
   }
 
-  /* The media tab's menu (Videos, Photos, Live broadcasts …) gets two more items: download
-     every video, download every photo. They are copies of X's own items, so they look the same;
-     X doesn't handle them (its handlers aren't copied). X's items are told apart by nothing but
-     their (translated) text, so they are never relied on: choosing a kind the tab isn't showing
-     changes the address to it (as X's own item does), which also has X ask for that list once
-     (its request is the one repeated). */
+  /* The media tab's menu (Videos, Photos, Live broadcasts …) gets three more items: download
+     everything (photos and videos), every video, every photo. They are copies of X's own items,
+     so they look the same; X doesn't handle them (its handlers aren't copied). X's items are told
+     apart by nothing but their (translated) text, so they are never relied on. */
   function addMenuItems() {
     const user = mediaTabUser();
-    const tab = user && document.querySelector('[role="tablist"] a[role="tab"][aria-expanded="true"]');
-    if (!tab || !/\/media\/?(\?|$)/i.test(tab.getAttribute("href") || "")) return;
+    const tab = user && document.querySelector('[role="tablist"] [role="tab"][aria-expanded="true"]');
+    if (!tab) return;
+    const href = tab.getAttribute("href");
+    if (href ? !/\/media\/?(\?|$)/i.test(href) : tab.getAttribute("aria-selected") !== "true") return;
     const menu = document.querySelector('[role="menu"]');
-    const own = menu && [...menu.querySelectorAll('[role="menuitem"]')].filter(item => !item.hasAttribute("data-x-downloader-item"));
+    const own = menu && [...menu.querySelectorAll('[role="menuitem"], [role="menuitemradio"]')]
+      .filter(item => !item.hasAttribute("data-x-downloader-item"));
     if (!own || own.length < 2) return;
     const added = [...menu.querySelectorAll("[data-x-downloader-item]")];
     if (added.length) {
@@ -1141,7 +1111,6 @@
       if (own[own.length - 1].nextElementSibling !== added[0]) own[own.length - 1].after(...added);
       return;
     }
-    const current = mediaTabKind();
     /* X marks the choice showing with a check mark; choosing it again only closes the menu. */
     const shown = own.find(item => item.querySelector("svg"));
     const checkSvg = shown?.querySelector("svg");
@@ -1153,7 +1122,8 @@
     const line = document.createElement("div");
     line.setAttribute("data-x-downloader-item", "");
     line.style.cssText = "height:1px;margin:4px 0;background:" + textColour + ";opacity:.15";
-    const items = ["video", "photo"].map(kind => {
+    const LABELS = { all: "Download all", video: "Download all videos", photo: "Download all photos" };
+    const items = ["all", "video", "photo"].map(kind => {
       const item = own[own.length - 1].cloneNode(true);
       item.setAttribute("data-x-downloader-item", "");
       item.removeAttribute("aria-checked");
@@ -1166,24 +1136,14 @@
       side?.append(mark);
       item.render = () => {
         const run = bulk && bulk.user === user && bulk.kind === kind ? bulk : null;
-        label.textContent = run ? (run.stopped ? "Stopping…" : "Stop downloading " + kind + "s")
-          : "Download all " + kind + "s";
+        label.textContent = run ? (run.stopped ? "Stopping…" : "Stop downloading") : LABELS[kind];
         mark.style.color = run ? DONE_COLOUR : textColour;
       };
       item.render();
       item.addEventListener("click", event => {
         event.stopPropagation();
         event.preventDefault();
-        toggleBulk(user, kind, async go => {
-          closeMenu();
-          if (!go || kind === current) return;
-          /* The tab shows that kind, as X's own item would do: X's router follows the address. */
-          const since = Date.now();
-          page.history.pushState(page.history.state, "", "/" + user + "/media" + (kind === "photo" ? "?filter=photo" : ""));
-          page.dispatchEvent(new PopStateEvent("popstate", { state: page.history.state }));
-          const name = kind === "photo" ? "UserPhotoTimeline" : "UserVideoTimeline";
-          for (let waited = 0; waited < 10000 && !(shared.timelines[name]?.at >= since); waited += 200) await wait(200);
-        });
+        toggleBulk(user, kind, closeMenu);
       });
       return item;
     });
@@ -1193,17 +1153,18 @@
   function startButtons() {
     const hosts = new Set();
     const scan = () => {
-      for (const article of document.querySelectorAll('article[data-testid="tweet"], article[role="article"]')) {
+      for (const article of document.querySelectorAll("article")) {
         const bar = barOf(article);
         if (!bar) continue;
         const id = idOfArticle(article);
-        const existing = bar.querySelector(":scope > " + HOST_TAG);
-        if (existing && existing.dataset.id === id) continue;
+        const { container, share } = barTarget(bar);
+        const existing = bar.querySelector(HOST_TAG);
+        if (existing && existing.dataset.id === id && existing.parentElement === container) continue;
         existing?.remove();
         if (!id || !hasMedia(article, id)) continue;
         /* Right after Share, the last item of the bar. */
-        const host = makeHost(id, bar);
-        bar.append(host);
+        const host = makeHost(id, bar, share);
+        container.append(host);
         hosts.add(host);
       }
       addMenuItems();
@@ -1497,13 +1458,7 @@
       toast("X Downloader is off.");
       return;
     }
-    if (typeof GM_registerMenuCommand === "function") {
-      GM_registerMenuCommand("Downloads", openDownloads);
-      if (typeof page.showDirectoryPicker === "function") {
-        GM_registerMenuCommand("Change download folder", () => forgetFolder().then(() =>
-          toast("The next \"Download all\" asks where to save.", 4000)));
-      }
-    }
+    if (typeof GM_registerMenuCommand === "function") GM_registerMenuCommand("Downloads", openDownloads);
     const begin = () => {
       page.__xDownloader = startButtons();
       if (!AUTO_START) toast("X Downloader is on. Click the bookmarklet again to turn it off.");
@@ -1514,7 +1469,7 @@
 
   /* Exposed for smoke-test.js only. */
   if (page.__xDownloaderTest) page.__xDownloaderTest({ fromApi, fromEmbed, collectText, posts, mediaOf, fileBase, embedToken, idOfArticle,
-    shared, downloadAll, postDone, bottomCursor, isDownloaded, markDownloaded, downloadLines, makeZip });
+    shared, downloadAll, postDone, bottomCursor, isDownloaded, markDownloaded, downloadLines, forgetDownload });
 
   try {
     start();
