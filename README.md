@@ -1,25 +1,57 @@
 # X Downloader
 
-A userscript that adds a download button to posts on X (x.com) and saves every photo and video of the post in the best quality X has.
-
-- **One button per post:** it sits in the post's action bar, right after Share, on every post with photos, videos or GIFs (in the timeline, on profiles, in search and on a post's own page). A post that quotes another and has no media of its own saves the quoted post's.
-- **Quality:** photos are saved at their original size (`name=orig`), videos and GIFs as the MP4 with the highest bitrate.
-- **All photos and videos of a profile:** the menu of a profile's media tab (Videos, Photos, Live broadcasts) gets **Download all** (photos, then videos), **Download all videos** and **Download all photos**. Every file is an ordinary download, saved into a folder named after the account in Downloads: `Downloads/username (Display Name)/…`, or just `Downloads/username/…` when the two are the same. A box in the corner shows the progress and has a Stop button. Posts already downloaded are skipped, so a stopped run carries on where it left off. If X asks to slow down, it waits and carries on by itself.
-- **Download history:** a post's button turns blue once it has been downloaded. Downloads are remembered in Tampermonkey's storage.
-- **List of downloads:** choose **Downloads** in Tampermonkey's menu to see everything you downloaded, newest first. Each line has a small picture, the account, the text, what was saved, the time and a link, and the list can be searched. Forgetting a line makes its button plain again; the files stay where they are.
-
-Files are named `username (Display Name) - text - id`, with ` - 1`, ` - 2` … when a post has several photos or videos.
+Save photos, videos and animated GIFs from individual posts or download a profile’s
+media in batches on x.com.
 
 ## Install
 
 1. Install [Tampermonkey](https://www.tampermonkey.net/).
-2. Open `x-downloader.user.js` in this repository, click **Raw**, and let Tampermonkey install it. Tampermonkey then updates it by itself when a new version is published here.
-3. Reload x.com. The first download may ask to allow downloading several files from x.com.
+2. [Install X Downloader](https://raw.githubusercontent.com/ataberkcemunal/x-downloader/main/x-downloader.user.js) and confirm in Tampermonkey.
+3. Reload x.com. If prompted, allow multiple downloads for the site.
 
-## Saving into a folder
+## Save a post
 
-Saving into the account's folder uses Tampermonkey's own downloads. Once, in Tampermonkey's settings: set **Config mode** to *Advanced*, then under **Downloads** set **Download Mode** to *Browser API*, and allow Tampermonkey to manage downloads when Chrome asks. The default whitelist already holds `.jpg`, `.png` and `.mp4`; if it was changed, add them back. Without this, "Download all" stops and says what to change.
+Click the download button after **Share** in the action bar. It appears in timelines,
+profiles, search results and individual posts. One click saves every media item.
+If a post has no media of its own, the button saves media from the quoted post.
 
-## Note
+- Photos use the original-size URL (`name=orig`).
+- Videos and animated GIFs use the available MP4 with the highest bitrate.
+- File names follow `username (Display Name) - text - id`. Multiple items get numbered
+  suffixes such as ` - 1` and ` - 2`.
 
-For personal archiving of content you have the right to keep. Re-uploading other people's content may break X's terms and copyright law. This project is not affiliated with X Corp.
+## Download a profile’s media
+
+### Set up account folders once
+
+In Tampermonkey settings, change **Config mode** to **Advanced**. Under **Downloads**,
+set **Download Mode** to **Browser API** and grant the requested download permission.
+Check that the file extension whitelist includes `.jpg`, `.png` and `.mp4`.
+If folder downloads are unavailable, the script stops and explains which setting to check.
+
+### Start, stop and resume
+
+Open the menu on a profile’s **Media** tab and choose a command.
+
+| Command | Files saved |
+| --- | --- |
+| **Download all** | Photos first, then videos |
+| **Download all photos** | Photos only |
+| **Download all videos** | Videos only |
+
+Files go into `Downloads/username (Display Name)/` or `Downloads/username/` when the
+names match. The progress panel shows the current run. If X limits requests, the script
+waits and retries. **Stop** keeps completed files. Run the command again to skip posts
+already marked as downloaded.
+
+## Download history
+
+A blue button means the post is in Tampermonkey’s download history. Click it to save
+another copy. Open **Downloads** in Tampermonkey to search the list, see what was saved
+and when, or return to the original post. Forgetting a post clears its blue marker
+and makes it eligible for future batches. Files on disk stay in place.
+
+Use this script only for content you have permission to save. Respect creators’ rights
+and X’s terms. This project is independent of X Corp.
+
+[MIT License](LICENSE)
