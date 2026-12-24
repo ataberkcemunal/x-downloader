@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         X Downloader
-// @version      0.1.6
+// @version      0.1.7
 // @description  Adds a download button to posts on X that saves every photo (original size) and video (highest quality), and remembers what was downloaded.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -50,7 +50,7 @@
   /* True in Tampermonkey, whether the loader reads this file or the built userscript runs. */
   const AUTO_START = typeof GM_registerMenuCommand === "function";
   /* Set by build.js to the userscript's version. */
-  const VERSION = "0.1.6";
+  const VERSION = "0.1.7";
   const HOST_TAG = "x-downloader";
   const LOG = "[X Downloader]";
   /* X's blue, for buttons whose post has been downloaded. */
@@ -150,7 +150,10 @@
   function keep(post) {
     if (!post) return;
     const kept = posts.get(post.id);
-    if (!kept || post.media.length >= kept.media.length) posts.set(post.id, post);
+    if (!kept || post.media.length >= kept.media.length) {
+      if (!post.quoted && kept?.quoted) post.quoted = kept.quoted;
+      posts.set(post.id, post);
+    }
     if (post.quoted) keep(post.quoted);
   }
 
@@ -272,9 +275,48 @@
   /* The token X's embeds send with a post's id. */
   const embedToken = id => (Number(id) / 1e15 * Math.PI).toString(36).replace(/(0+|\.)/g, "");
 
-  /* A post's details: the kept ones, X's embed API, or the post's own page. */
-  async function postFor(id) {
-    if (mediaOf(posts.get(id)).media.length) return posts.get(id);
+  const QUOTE_CARD = 'div[role="link"][data-href*="/status/"]';
+
+  /* X's player keeps a progressive MP4 alongside the streaming source. Read only
+     the mounted player's React ancestors, never another post or a partial gallery. */
+  function fromPlayer(article, id) {
+    if (!article) return null;
+    const belongs = element => element.closest(QUOTE_CARD) === article.closest(QUOTE_CARD) &&
+      element.closest("article") === article.closest("article");
+    if ([...article.querySelectorAll('img[src*="pbs.twimg.com/media/"]')].some(belongs)) return null;
+    const videos = [...article.querySelectorAll("video")].filter(belongs);
+    if (videos.length !== 1) return null;
+    const video = videos[0];
+    /* The video can be mounted in a separate React tree from the player controls. */
+    const seen = new Set();
+    for (let node = video; node && node !== article; node = node.parentElement) {
+      const key = Object.keys(node).find(name => name.startsWith("__reactFiber$"));
+      if (!key) continue;
+      for (let fiber = node[key]; fiber && fiber.stateNode !== article && !seen.has(fiber); fiber = fiber.return) {
+        seen.add(fiber);
+        const props = fiber.memoizedProps;
+        const player = props?.playerProps || props;
+        const content = player?.content;
+        if (content?.tweetId !== id || !["video", "gif"].includes(content.contentType)) continue;
+        const urls = [...new Set([player.progressiveSrc, player.src].filter(url =>
+          typeof url === "string" && /^https:\/\/video\.twimg\.com\/[^?#]+\.mp4(?:\?|$)/i.test(url)))];
+        if (!urls.length) continue;
+        const preview = /^https:\/\/pbs\.twimg\.com\//.test(player.poster) ? player.poster : "";
+        const known = posts.get(id);
+        const link = article.querySelector('a[href*="/status/' + id + '"]');
+        const user = link?.getAttribute("href")?.match(/^\/(\w+)\/status\//)?.[1];
+        return { id, user: known?.user || user || "", name: known?.name || content.displayMetadata?.artist || "",
+          text: known?.text || article.querySelector('[data-testid="tweetText"]')?.textContent || "",
+          posted: known?.posted || null, quoted: null, media: [{ kind: content.contentType, urls, preview, ext: "mp4" }] };
+      }
+    }
+    return null;
+  }
+
+  /* A post's details: the kept ones, the player, X's embed API, or the post's own page. */
+  async function postFor(id, article) {
+    if (!posts.get(id)?.media.length) keep(fromPlayer(article, id));
+    if (posts.get(id)?.media.length) return posts.get(id);
     const url = "https://cdn.syndication.twimg.com/tweet-result?id=" + id + "&lang=en&token=" + embedToken(id);
     try {
       const blob = await fetchFile(url, { kind: "json" });
@@ -282,7 +324,7 @@
     } catch (error) {
       console.warn(LOG, "embed API failed", error);
     }
-    if (!mediaOf(posts.get(id)).media.length) {
+    if (!posts.get(id)?.media.length) {
       try {
         const detail = new URL("/i/status/" + id, location.href);
         const response = await shared.nativeFetch(detail.href, { credentials: "same-origin" });
@@ -296,8 +338,13 @@
   }
 
   /* The photos and videos to save for a post: its own, or the quoted post's. */
-  const mediaOf = post => post?.media.length ? { post, media: post.media } : post?.quoted?.media.length
-    ? { post: post.quoted, media: post.quoted.media } : { post, media: [] };
+  function mediaOf(post) {
+    if (!post?.media.length && post?.quoted) {
+      const quote = posts.get(post.quoted.id) || post.quoted;
+      if (quote.media.length) return { post: quote, media: quote.media };
+    }
+    return { post, media: post?.media || [] };
+  }
 
   /* ---------- What was downloaded ---------- */
 
@@ -492,8 +539,11 @@
 
   /* Every photo and video of a post, each its own file ("… - 2.jpg" when there are several),
      with the progress of the whole. Returns what to remember about the post. */
-  async function downloadPost(id, onProgress) {
-    const { post, media } = mediaOf(await postFor(id));
+  async function downloadPost(id, onProgress, article) {
+    /* A mounted target already identifies the owner. A missing MP4 on that
+       post must not silently switch a mixed post to its quote. */
+    const resolved = await postFor(id, article);
+    const { post, media } = article ? { post: resolved, media: resolved?.media || [] } : mediaOf(resolved);
     if (!media.length) throw new Error("X didn't provide a downloadable photo or MP4 for this post.");
     return saveMedia(post, media, onProgress);
   }
@@ -747,7 +797,14 @@
         button.classList.remove("busy");
         button.replaceChildren(text);
       };
-      downloadPost(id, onProgress).then(
+      const article = button.getRootNode().host.closest("article");
+      const target = mediaTarget(article, idOfArticle(article));
+      if (target?.id !== id) {
+        button.classList.remove("busy");
+        button.repaint();
+        return;
+      }
+      downloadPost(id, onProgress, target.article).then(
         details => {
           button.classList.remove("busy");
           button.replaceChildren();
@@ -807,9 +864,13 @@
       const id = time.closest('a[href*="/status/"]')?.getAttribute("href")?.match(/\/status\/(\d+)/)?.[1];
       if (id) return id;
     }
+    /* On the detail page the video credit can precede the post's timestamp. */
+    const detailId = location.pathname.match(/^\/\w+\/status\/(\d+)\/?$/)?.[1];
+    if (detailId && !article.closest('[role="article"]') &&
+        article.querySelector('a[href$="/status/' + detailId + '"]')) return detailId;
     const outerHref = article.closest('[data-href*="/status/"]');
     for (const link of article.querySelectorAll('a[href*="/status/"]')) {
-      if (link.closest("article") !== article || link.closest('div[role="link"]')) continue;
+      if (link.closest("article") !== article || link.closest('div[role="link"], [role="group"]')) continue;
       if (link.closest('[data-href*="/status/"]') !== outerHref) continue;
       const id = link.getAttribute("href")?.match(/\/status\/(\d+)\/?$/)?.[1];
       if (id) return id;
@@ -820,11 +881,24 @@
     return null;
   }
 
-  /* Whether a post has photos or videos to save: its kept details say so, or the page shows
-     some (its own, or a quoted post's). */
-  function hasMedia(article, id) {
-    if (mediaOf(posts.get(id)).media.length) return true;
-    return [...article.querySelectorAll(MEDIA_IN_PAGE)].some(element => element.closest("article") === article);
+  /* A quote can be a separate article inside a link. Keep the button on the
+     outer bar, but read the player and record downloads under the media owner. */
+  function mediaTarget(article, id) {
+    const post = posts.get(id);
+    if (post?.media.length) return { id, article };
+    let quote = null;
+    for (const element of article.querySelectorAll(MEDIA_IN_PAGE)) {
+      const card = element.closest(QUOTE_CARD);
+      if (!card || !article.contains(card)) {
+        if (element.closest("article") === article) return { id, article };
+        continue;
+      }
+      const quoteId = card.getAttribute("data-href").match(/^\/\w+\/status\/(\d+)\/?$/)?.[1];
+      if (quoteId && quoteId !== id) quote = { id: quoteId, article: card.querySelector("article") || card };
+    }
+    if (quote) return quote;
+    const target = mediaOf(post);
+    return target.media.length ? { id: target.post.id, article: null } : null;
   }
 
   /* The action bar of a post: the group that holds its Reply and Like buttons. */
@@ -1159,12 +1233,13 @@
       for (const article of document.querySelectorAll("article")) {
         const bar = barOf(article);
         if (!bar) continue;
-        const id = idOfArticle(article);
+        const outerId = idOfArticle(article);
+        const id = outerId && mediaTarget(article, outerId)?.id;
         const { container, share } = barTarget(bar);
         const existing = bar.querySelector(HOST_TAG);
         if (existing && existing.dataset.id === id && existing.parentElement === container) continue;
         existing?.remove();
-        if (!id || !hasMedia(article, id)) continue;
+        if (!id) continue;
         /* Right after Share, the last item of the bar. */
         const host = makeHost(id, bar, share);
         container.append(host);
@@ -1471,7 +1546,7 @@
   }
 
   /* Exposed for smoke-test.js only. */
-  if (page.__xDownloaderTest) page.__xDownloaderTest({ fromApi, fromEmbed, collectText, posts, mediaOf, fileBase, embedToken, idOfArticle,
+  if (page.__xDownloaderTest) page.__xDownloaderTest({ fromApi, fromEmbed, fromPlayer, downloadPost, collectText, posts, mediaOf, fileBase, embedToken, idOfArticle, mediaTarget,
     shared, downloadAll, postDone, bottomCursor, isDownloaded, markDownloaded, downloadLines, forgetDownload });
 
   try {
