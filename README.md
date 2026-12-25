@@ -51,7 +51,17 @@ another copy. Open **Downloads** in Tampermonkey to search the list, see what wa
 and when, or return to the original post. Forgetting a post clears its blue marker
 and makes it eligible for future batches. Files on disk stay in place.
 
-Use this script only for content you have permission to save. Respect creators’ rights
-and X’s terms. This project is independent of X Corp.
+## Disclaimer
+
+- This is an independent project. It is not affiliated with, endorsed by or sponsored by X Corp..
+  Product names and trademarks belong to their owners and are used only to describe compatibility.
+- The script does not grant you any rights to the content you save. Save only your own content or
+  content you have permission or another legal right to save. Do not republish or sell other
+  people's work without permission.
+- You are responsible for how you use the script, including compliance with copyright and privacy
+  law and with X's terms. Using it may breach those terms and lead to limits on your account.
+- The script is provided "as is", without warranty, as described in the [MIT License](LICENSE).
+- Rights holders can report concerns about this repository by opening an
+  [issue](https://github.com/ataberkcemunal/x-downloader/issues).
 
 [MIT License](LICENSE)
