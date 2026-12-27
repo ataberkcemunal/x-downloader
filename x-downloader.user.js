@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         X Downloader
-// @version      0.1.8
+// @version      0.1.9
 // @description  Adds a download button to posts on X that saves every photo (original size) and video (highest quality), and remembers what was downloaded.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -50,7 +50,7 @@
   /* True in Tampermonkey, whether the loader reads this file or the built userscript runs. */
   const AUTO_START = typeof GM_registerMenuCommand === "function";
   /* Set by build.js to the userscript's version. */
-  const VERSION = "0.1.8";
+  const VERSION = "0.1.9";
   const HOST_TAG = "x-downloader";
   const LOG = "[X Downloader]";
   /* X's blue, for buttons whose post has been downloaded. */
@@ -60,11 +60,12 @@
 
   const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-  /* Text made safe for a file name: no links, no characters file systems refuse, at most `max`
-     characters. */
+  /* Text made safe for a file name: no links, no characters file systems refuse, no invisible ones
+     (Chrome refuses a download into a folder when its name holds one, such as the joiner inside
+     many emoji), at most `max` characters, not cut in the middle of an emoji. */
   const cleanName = (text, max = 60) =>
     (text || "").replace(/https?:\/\/\S+/g, " ").replace(/[\\/:*?"<>|\u0000-\u001f]/g, " ").replace(/#\S+/g, "")
-      .replace(/\s+/g, " ").trim().slice(0, max).trim();
+      .replace(/[\p{Cc}\p{Cf}]/gu, "").replace(/\s+/g, " ").trim().slice(0, max).replace(/[\ud800-\udbff]$/, "").trim();
 
   const extensionOf = type =>
     ({ "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif", "video/mp4": "mp4" })[type] || "";
@@ -105,6 +106,9 @@
     return null;
   }
 
+  /* A post's text as typed: X gives its &, < and > as &amp;, &lt; and &gt;. */
+  const plainText = text => (text || "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+
   /* A post from X's API (GraphQL "Tweet", sometimes wrapped as "TweetWithVisibilityResults"),
      made into { id, user, name, text, posted, media, quoted }. */
   function fromApi(result) {
@@ -125,7 +129,7 @@
       id: result.rest_id,
       user: user.core?.screen_name || user.legacy?.screen_name || "",
       name: user.core?.name || user.legacy?.name || "",
-      text: result.note_tweet?.note_tweet_results?.result?.text || details?.full_text || legacy?.full_text || "",
+      text: plainText(result.note_tweet?.note_tweet_results?.result?.text || details?.full_text || legacy?.full_text),
       posted: details?.created_at_ms || Date.parse(legacy?.created_at) || null,
       media,
       quoted: result.quoted_status_result?.result ? fromApi(result.quoted_status_result.result) : null,
@@ -139,7 +143,7 @@
       id: data.id_str,
       user: data.user?.screen_name || "",
       name: data.user?.name || "",
-      text: data.text || "",
+      text: plainText(data.text),
       posted: Date.parse(data.created_at) || null,
       media: (data.mediaDetails || []).map(normalizeMedia).filter(Boolean),
       quoted: data.quoted_tweet ? fromEmbed(data.quoted_tweet) : null,
@@ -403,11 +407,13 @@
 
   /* Buttons that show whether their post was downloaded, painted again when that changes. */
   const paintable = new Set();
+  /* Forgets the buttons no longer in the page, which would otherwise be kept in memory. */
+  const dropGone = () => {
+    for (const button of paintable) if (!button.isConnected && button.painted) paintable.delete(button);
+  };
   const repaintAll = () => {
-    for (const button of paintable) {
-      if (!button.isConnected && button.painted) paintable.delete(button);
-      else button.repaint?.();
-    }
+    dropGone();
+    for (const button of paintable) button.repaint?.();
   };
 
   function markDownloaded(key, details) {
@@ -776,6 +782,7 @@
   function wireButton(button, id) {
     const key = "t:" + id;
     const setIcon = name => button.replaceChildren(icon(name));
+    let doneTimer = 0;
     paintable.add(button);
     button.repaint = () => {
       button.painted = true;
@@ -788,6 +795,7 @@
     };
     button.addEventListener("click", () => {
       if (button.classList.contains("busy") || button.querySelector(".percent")) return;
+      clearTimeout(doneTimer);
       button.classList.add("busy");
       setIcon("busy");
       const onProgress = fraction => {
@@ -811,7 +819,7 @@
           markDownloaded(key, details);
           button.replaceChildren(icon("done"));
           button.classList.add("downloaded");
-          setTimeout(() => {
+          doneTimer = setTimeout(() => {
             button.replaceChildren();
             button.repaint();
           }, 1500);
@@ -936,7 +944,7 @@
 
   /* One page of a profile's photos or videos, asked for as X's own page asks for it (the same
      address and headers, with the next cursor). When X says to slow down (429), waits until it
-     allows more. */
+     allows more. Null once the run is stopped. */
   async function timelinePage(run, cursor, update) {
     const template = shared.timelines[TIMELINE_OF[run.pass]] || shared.timelines.UserMedia;
     if (!template) throw new Error("Couldn't find X's list of posts. Reload the page and try again.");
@@ -952,8 +960,10 @@
     const headers = {};
     for (const [name, value] of Object.entries(template.headers)) if (!/^x-client-transaction-id$/i.test(name)) headers[name] = value;
     for (let attempt = 0; ; attempt++) {
+      if (run.stopped) return null;
       const response = await shared.nativeFetch(url.href, { headers, credentials: "include" });
-      if (response.status === 429 && attempt < 6 && !run.stopped) {
+      if (run.stopped) return null;
+      if (response.status === 429 && attempt < 6) {
         const reset = Number(response.headers.get("x-rate-limit-reset")) * 1000;
         const delay = reset > Date.now() ? Math.min(reset - Date.now() + 2000, 16 * 60 * 1000) : 60 * 1000;
         run.note = "X asks to slow down: carrying on in " + Math.ceil(delay / 60000) + " min.";
@@ -969,7 +979,8 @@
   }
 
   /* The run in progress: { user, kind ("all", "photo" or "video"), pass (the kind being
-     downloaded now), folder, saved, skipped, failed, stopped, done, note }. One at a time. */
+     downloaded now), folder, saved, skipped, failed, stopped, error (it ended with one), done,
+     note }. One at a time. */
   let bulk = null;
 
   const TIMELINE_OF = { photo: "UserPhotoTimeline", video: "UserVideoTimeline" };
@@ -995,7 +1006,7 @@
      already downloaded (or the whole post, with its button) is skipped. */
   async function downloadAll(user, kind, update) {
     const folder = canUseFolders() ? folderName(user) : "";
-    const run = bulk = { user, kind, pass: null, folder, saved: 0, skipped: 0, failed: 0, stopped: false, done: false, note: "" };
+    const run = bulk = { user, kind, pass: null, folder, saved: 0, skipped: 0, failed: 0, stopped: false, error: false, done: false, note: "" };
     update(run);
     try {
       for (const pass of kind === "all" ? ["photo", "video"] : [kind]) {
@@ -1012,6 +1023,7 @@
         while (!run.stopped) {
           const found = [];
           const json = await timelinePage(run, cursor, update);
+          if (!json) break;
           collectPosts(json, 0, found);
           const fresh = found.filter(post => !seen.has(post.id));
           for (const post of fresh) seen.add(post.id);
@@ -1044,6 +1056,9 @@
           cursor = next;
         }
       }
+    } catch (error) {
+      run.error = true;
+      throw error;
     } finally {
       run.done = true;
       bulk = null;
@@ -1142,7 +1157,7 @@
     iconBox.append(icon("download"));
     const main = element("div", "main");
     main.append(element("div", "title", run.done
-      ? (run.stopped ? "Stopped" : "Done") + ": " + noun + " of @" + run.user
+      ? (run.error ? "Stopped by an error" : run.stopped ? "Stopped" : "Done") + ": " + noun + " of @" + run.user
       : (run.stopped ? "Stopping…" : "Downloading all " + noun + " of @" + run.user)));
     const counts = [run.saved + " posts saved"];
     if (run.skipped) counts.push(run.skipped + " already downloaded");
@@ -1228,7 +1243,6 @@
   }
 
   function startButtons() {
-    const hosts = new Set();
     const scan = () => {
       for (const article of document.querySelectorAll("article")) {
         const bar = barOf(article);
@@ -1243,8 +1257,8 @@
         /* Right after Share, the last item of the bar. */
         const host = makeHost(id, bar, share);
         container.append(host);
-        hosts.add(host);
       }
+      dropGone();
       addMenuItems();
     };
     let queued = false;
@@ -1263,7 +1277,6 @@
       stop() {
         observer.disconnect();
         for (const host of document.querySelectorAll(HOST_TAG)) if (!("panel" in host.dataset)) host.remove();
-        hosts.clear();
       },
     };
   }
@@ -1369,12 +1382,15 @@
     const lines = downloadLines();
     const host = document.createElement(HOST_TAG);
     host.dataset.panel = "";
+    /* What had the focus gets it back when the panel closes. */
+    const opener = document.activeElement;
     const root = host.attachShadow({ mode: "open" });
     const style = document.createElement("style");
     style.textContent = PANEL_CSS;
     const panel = document.createElement("div");
     panel.className = "panel";
     panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-modal", "true");
     panel.setAttribute("aria-label", "X downloads");
     const header = document.createElement("header");
     const title = document.createElement("h2");
@@ -1384,6 +1400,7 @@
     const search = document.createElement("input");
     search.type = "search";
     search.placeholder = "Search by account, text or kind";
+    search.setAttribute("aria-label", search.placeholder);
     const close = document.createElement("button");
     close.className = "close";
     close.title = "Close (Esc)";
@@ -1485,8 +1502,11 @@
       remove.addEventListener("click", () => {
         for (const key of line.keys) forgetDownload(key);
         lines.splice(lines.indexOf(line), 1);
+        const index = [...list.querySelectorAll(".remove")].indexOf(remove);
         row.remove();
         showCount(matching().length);
+        const left = list.querySelectorAll(".remove");
+        (left[Math.min(index, left.length - 1)] || search).focus({ preventScroll: true });
       });
       row.append(thumb, main, when, link, remove);
       return row;
@@ -1495,8 +1515,19 @@
     const shut = () => {
       host.remove();
       document.removeEventListener("keydown", onKey, true);
+      if (opener?.isConnected) opener.focus({ preventScroll: true });
     };
     const onKey = event => {
+      /* Tab stays within the panel. */
+      if (event.key === "Tab") {
+        const stops = [...root.querySelectorAll("input, button, a[href]")];
+        const first = stops[0];
+        const last = stops[stops.length - 1];
+        if (!root.activeElement || root.activeElement === (event.shiftKey ? first : last)) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus();
+        }
+      }
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
