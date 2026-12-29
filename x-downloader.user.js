@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         X Downloader
-// @version      0.1.9
+// @version      0.1.10
 // @description  Adds a download button to posts on X that saves every photo (original size) and video (highest quality), and remembers what was downloaded.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -50,7 +50,7 @@
   /* True in Tampermonkey, whether the loader reads this file or the built userscript runs. */
   const AUTO_START = typeof GM_registerMenuCommand === "function";
   /* Set by build.js to the userscript's version. */
-  const VERSION = "0.1.9";
+  const VERSION = "0.1.10";
   const HOST_TAG = "x-downloader";
   const LOG = "[X Downloader]";
   /* X's blue, for buttons whose post has been downloaded. */
@@ -835,10 +835,13 @@
     button.repaint();
   }
 
-  /* Clicks on the button don't reach X, which would open the post. */
+  /* Clicks on the button don't reach X, which would open the post. Of the keys only those that
+     press the button stop here: a clicked button keeps the focus, and Esc or the arrow keys must
+     still reach X's photo viewer. */
   function isolateEvents(host) {
     for (const type of ["pointerdown", "pointerup", "mousedown", "mouseup", "touchstart", "touchend", "click", "dblclick", "contextmenu", "keydown"]) {
       host.addEventListener(type, event => {
+        if (type === "keydown" && event.key !== "Enter" && event.key !== " ") return;
         event.stopPropagation();
         if (type === "click" || type === "dblclick") event.preventDefault();
       });
