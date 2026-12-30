@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         X Downloader
-// @version      0.1.10
+// @version      0.2.0
 // @description  Adds a download button to posts on X that saves every photo (original size) and video (highest quality), and remembers what was downloaded.
+// @icon         data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2048%2048'%3E%3Crect%20width='48'%20height='48'%20rx='13'%20fill='%231d9bf0'/%3E%3Cg%20fill='none'%20stroke='%23fff'%20stroke-width='3.4'%20stroke-linecap='round'%20stroke-linejoin='round'%3E%3Cpath%20d='M24%2010v18M16.5%2021l7.5%207.5%207.5-7.5'/%3E%3Cpath%20stroke='%230f1419'%20d='M11.5%2030v2.5a5.5%205.5%200%200%200%205.5%205.5h14a5.5%205.5%200%200%200%205.5-5.5V30'/%3E%3C/g%3E%3C/svg%3E
 // @match        https://x.com/*
 // @match        https://twitter.com/*
 // @grant        GM_getValue
@@ -50,7 +51,7 @@
   /* True in Tampermonkey, whether the loader reads this file or the built userscript runs. */
   const AUTO_START = typeof GM_registerMenuCommand === "function";
   /* Set by build.js to the userscript's version. */
-  const VERSION = "0.1.10";
+  const VERSION = "0.2.0";
   const HOST_TAG = "x-downloader";
   const LOG = "[X Downloader]";
   /* X's blue, for buttons whose post has been downloaded. */
@@ -648,7 +649,8 @@
       }
       if (!saved) {
         console.warn(LOG, "every address failed", failures);
-        throw new Error("Couldn't download " + name + ".");
+        /* The files before this one are saved: only the rest is left to try again. */
+        throw Object.assign(new Error("Couldn't download " + name + "."), { left: media.slice(index) });
       }
       onProgress?.((index + 1) / media.length);
       if (index < media.length - 1) await wait(150);
@@ -945,9 +947,13 @@
     for (const end = Date.now() + ms; Date.now() < end && !run.stopped;) await wait(Math.min(1000, end - Date.now()));
   }
 
+  /* How long to wait before asking again for a page that didn't come. */
+  const PAGE_RETRY_SECONDS = [5, 15, 30, 60];
+
   /* One page of a profile's photos or videos, asked for as X's own page asks for it (the same
      address and headers, with the next cursor). When X says to slow down (429), waits until it
-     allows more. Null once the run is stopped. */
+     allows more; when X or the connection fails for a moment, asks again up to four times, a
+     little later each time. Null once the run is stopped. */
   async function timelinePage(run, cursor, update) {
     const template = shared.timelines[TIMELINE_OF[run.pass]] || shared.timelines.UserMedia;
     if (!template) throw new Error("Couldn't find X's list of posts. Reload the page and try again.");
@@ -962,28 +968,46 @@
     /* A transaction id is made for each request: an old one is left out rather than sent again. */
     const headers = {};
     for (const [name, value] of Object.entries(template.headers)) if (!/^x-client-transaction-id$/i.test(name)) headers[name] = value;
-    for (let attempt = 0; ; attempt++) {
+    const pause = async (delay, note) => {
+      run.note = note;
+      update();
+      await waitUnlessStopped(delay, run);
+      run.note = "";
+      update();
+    };
+    let limits = 0;
+    let failures = 0;
+    for (;;) {
       if (run.stopped) return null;
-      const response = await shared.nativeFetch(url.href, { headers, credentials: "include" });
+      let response = null;
+      let problem = null;
+      try {
+        response = await shared.nativeFetch(url.href, { headers, credentials: "include" });
+        if (response.ok) return run.stopped ? null : await response.json();
+        problem = new Error("X answered " + response.status + " when asked for the posts.");
+      } catch (error) {
+        console.warn(LOG, "couldn't read a page of posts", error);
+        problem = new Error("Couldn't reach X to ask for the posts. Check the connection and try again.");
+      }
       if (run.stopped) return null;
-      if (response.status === 429 && attempt < 6) {
+      if (response?.status === 429 && limits < 6) {
+        limits++;
         const reset = Number(response.headers.get("x-rate-limit-reset")) * 1000;
         const delay = reset > Date.now() ? Math.min(reset - Date.now() + 2000, 16 * 60 * 1000) : 60 * 1000;
-        run.note = "X asks to slow down: carrying on in " + Math.ceil(delay / 60000) + " min.";
-        update();
-        await waitUnlessStopped(delay, run);
-        run.note = "";
-        update();
+        await pause(delay, "X asks to slow down: carrying on in " + Math.ceil(delay / 60000) + " min.");
         continue;
       }
-      if (!response.ok) throw new Error("X answered " + response.status + " when asked for the posts.");
-      return response.json();
+      /* Another refusal (signed out, a changed address) would only be repeated. */
+      const passing = !response || response.ok || response.status === 408 || response.status >= 500;
+      if (!passing || failures >= PAGE_RETRY_SECONDS.length) throw problem;
+      const seconds = PAGE_RETRY_SECONDS[failures++];
+      await pause(seconds * 1000, "X didn't answer properly: trying again in " + seconds + " s.");
     }
   }
 
   /* The run in progress: { user, kind ("all", "photo" or "video"), pass (the kind being
-     downloaded now), folder, saved, skipped, failed, stopped, error (it ended with one), done,
-     note }. One at a time. */
+     downloaded now), folder, saved, skipped, failed, failures (the posts that weren't saved: {
+     post, media, left, key }), stopped, error (it ended with one), done, note }. One at a time. */
   let bulk = null;
 
   const TIMELINE_OF = { photo: "UserPhotoTimeline", video: "UserVideoTimeline" };
@@ -1001,15 +1025,46 @@
      the username when the display name is missing or the same. */
   const folderName = user => ownerName(user, shared.userNames.get(user.toLowerCase()));
 
+  /* Saves what is left of a post's photos or videos and remembers it. */
+  async function savePost(run, { post, media, left, key }) {
+    if (run.folder) await saveToFolder(run.folder, post, left);
+    else await saveMedia(post, left);
+    markDownloaded(key + post.id, describePost(post, media));
+  }
+
+  /* Tries the posts that failed once more, only the files that are missing. */
+  async function retryFailures(run, update) {
+    if (!run.failures.length || run.stopped) return;
+    run.note = "Trying the failed posts again.";
+    update(run);
+    await waitUnlessStopped(5000, run);
+    for (const failure of [...run.failures]) {
+      if (run.stopped) break;
+      try {
+        await savePost(run, failure);
+        run.failures.splice(run.failures.indexOf(failure), 1);
+        run.failed--;
+        run.saved++;
+      } catch (error) {
+        if (error.setup) throw error;
+        console.warn(LOG, "couldn't download post " + failure.post.id + " again", error);
+      }
+      update(run);
+      await wait(200);
+    }
+    run.note = "";
+  }
+
   /* Saves the photos ("photo"), the videos and GIFs ("video"), or both ("all": the photos, then
      the videos) of every post in a profile's media tab, newest first, page by page, each file as
      an ordinary download: into a folder named after the account in Downloads ("NASA/…",
      "username (Display Name)/…") when
      Tampermonkey can, otherwise straight into Downloads. A post whose photos or videos were
-     already downloaded (or the whole post, with its button) is skipped. */
+     already downloaded (or the whole post, with its button) is skipped. The posts that failed are
+     tried once more at the end. */
   async function downloadAll(user, kind, update) {
     const folder = canUseFolders() ? folderName(user) : "";
-    const run = bulk = { user, kind, pass: null, folder, saved: 0, skipped: 0, failed: 0, stopped: false, error: false, done: false, note: "" };
+    const run = bulk = { user, kind, pass: null, folder, saved: 0, skipped: 0, failed: 0, failures: [], stopped: false, error: false, done: false, note: "" };
     update(run);
     try {
       for (const pass of kind === "all" ? ["photo", "video"] : [kind]) {
@@ -1040,12 +1095,11 @@
               continue;
             }
             try {
-              if (folder) await saveToFolder(folder, post, media);
-              else await saveMedia(post, media);
-              markDownloaded(key + post.id, describePost(post, media));
+              await savePost(run, { post, media, left: media, key });
               run.saved++;
             } catch (error) {
               if (error.setup) throw error;
+              run.failures.push({ post, media, left: error.left || media, key });
               run.failed++;
               console.warn(LOG, "couldn't download post " + post.id, error);
             }
@@ -1059,11 +1113,13 @@
           cursor = next;
         }
       }
+      await retryFailures(run, update);
     } catch (error) {
       run.error = true;
       throw error;
     } finally {
       run.done = true;
+      run.note = "";
       bulk = null;
       update(run);
     }
@@ -1124,6 +1180,9 @@
     ".title{font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}",
     ".line{color:#a3aab2;font-size:13px}",
     ".note{color:#ffd400;font-size:13px}",
+    ".failures{display:flex;flex-direction:column;gap:2px;max-height:132px;overflow:auto;margin-top:6px;font-size:13px}",
+    ".failures a{color:" + DONE_COLOUR + ";text-decoration:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:none}",
+    ".failures a:hover{text-decoration:underline}",
     "button{all:unset;box-sizing:border-box;flex:none;cursor:pointer;border-radius:999px;font-weight:700;font-size:14px}",
     "button:focus-visible{outline:2px solid " + DONE_COLOUR + ";outline-offset:2px}",
     ".stop{padding:7px 14px;background:#fff;color:#0f1419}",
@@ -1169,6 +1228,21 @@
     if (run.kind === "all" && !run.done && run.pass) main.append(element("div", "line", "Now: " + run.pass + "s"));
     main.append(element("div", "line", run.folder ? "Into Downloads/" + run.folder : "Into Downloads"));
     if (run.note) main.append(element("div", "note", run.note));
+    /* Once it is over: the posts that weren't saved, to open and save with their own button. */
+    if (run.done && run.failures.length) {
+      main.append(element("div", "note", "Not saved:"));
+      const list = element("div", "failures");
+      for (const { post } of run.failures) {
+        const link = element("a", "", cleanName(post.text, 60) || "Post " + post.id);
+        link.href = "https://x.com/" + (post.user || "i") + "/status/" + post.id;
+        link.target = "_blank";
+        link.rel = "noopener";
+        /* The box holds back what a click does; this one opens the post. */
+        link.addEventListener("click", event => event.stopPropagation());
+        list.append(link);
+      }
+      main.append(list);
+    }
     const button = run.done ? element("button", "close", "×") : element("button", "stop", "Stop");
     button.type = "button";
     button.title = run.done ? "Close" : "Stop (what was downloaded stays)";
@@ -1183,7 +1257,8 @@
     });
     if (run.stopped && !run.done) button.disabled = true;
     box.replaceChildren(iconBox, main, button);
-    if (run.done) host.hideTimer = setTimeout(() => host.remove(), 15000);
+    /* The list of what wasn't saved stays until it is closed. */
+    if (run.done && !run.failures.length) host.hideTimer = setTimeout(() => host.remove(), 15000);
   }
 
   /* The media tab's menu (Videos, Photos, Live broadcasts …) gets three more items: download

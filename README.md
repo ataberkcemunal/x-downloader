@@ -40,9 +40,11 @@ Open the menu on a profile’s **Media** tab and choose a command.
 | **Download all videos** | Videos only |
 
 Files go into `Downloads/username (Display Name)/` or `Downloads/username/` when the
-names match. The progress panel shows the current run. If X limits requests, the script
-waits and retries. **Stop** keeps completed files. Run the command again to skip posts
-already marked as downloaded.
+names match. The progress panel shows the current run. If X limits requests, or the
+connection or X fails for a moment, the script waits and retries. Posts that could not be
+saved are tried once more at the end. Any still missing are listed with links, and the
+panel stays open until you close it. **Stop** keeps completed files. Run the command again
+to skip posts already marked as downloaded.
 
 ## Download history
 
