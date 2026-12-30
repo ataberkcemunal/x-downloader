@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         X Downloader
-// @version      0.2.0
+// @version      0.2.1
 // @description  Adds a download button to posts on X that saves every photo (original size) and video (highest quality), and remembers what was downloaded.
 // @icon         data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2048%2048'%3E%3Crect%20width='48'%20height='48'%20rx='13'%20fill='%231d9bf0'/%3E%3Cg%20fill='none'%20stroke='%23fff'%20stroke-width='3.4'%20stroke-linecap='round'%20stroke-linejoin='round'%3E%3Cpath%20d='M24%2010v18M16.5%2021l7.5%207.5%207.5-7.5'/%3E%3Cpath%20stroke='%230f1419'%20d='M11.5%2030v2.5a5.5%205.5%200%200%200%205.5%205.5h14a5.5%205.5%200%200%200%205.5-5.5V30'/%3E%3C/g%3E%3C/svg%3E
 // @match        https://x.com/*
@@ -51,7 +51,7 @@
   /* True in Tampermonkey, whether the loader reads this file or the built userscript runs. */
   const AUTO_START = typeof GM_registerMenuCommand === "function";
   /* Set by build.js to the userscript's version. */
-  const VERSION = "0.2.0";
+  const VERSION = "0.2.1";
   const HOST_TAG = "x-downloader";
   const LOG = "[X Downloader]";
   /* X's blue, for buttons whose post has been downloaded. */
@@ -692,6 +692,9 @@
      it, are copied from the Share button it follows. */
   const BUTTON_CSS = [
     ":host{all:initial;display:flex;align-items:center;justify-content:center;flex:0 0 auto;width:var(--box,auto);height:var(--box,auto);margin-left:var(--gap,12px)}",
+    ":host([data-viewer]){position:fixed;top:10px;left:56px;z-index:2147483646;margin:0;background:rgba(0,0,0,.75);border-radius:50%}",
+    ":host([data-viewer]) button{width:36px;height:36px;padding:8px}",
+    ":host([data-viewer]) button::before{inset:0}",
     "button{all:unset;box-sizing:border-box;position:relative;width:var(--icon,19px);height:var(--icon,19px);",
     "display:grid;place-items:center;cursor:pointer;color:var(--fg,rgb(113,118,123));transition:color .15s}",
     "button::before{content:'';position:absolute;inset:var(--halo,-8px);border-radius:999px;transition:background .15s}",
@@ -768,7 +771,8 @@
     const root = host.attachShadow({ mode: "open" });
     const style = document.createElement("style");
     style.textContent = BUTTON_CSS;
-    const look = barStyle(bar, share);
+    if (!bar) host.dataset.viewer = "";
+    const look = bar ? barStyle(bar, share) : { fg: "#fff", icon: "20px" };
     for (const [name, value] of Object.entries(look)) if (value) host.style.setProperty("--" + name, value);
     const button = document.createElement("button");
     button.type = "button";
@@ -807,8 +811,9 @@
         button.classList.remove("busy");
         button.replaceChildren(text);
       };
-      const article = button.getRootNode().host.closest("article");
-      const target = mediaTarget(article, idOfArticle(article));
+      const host = button.getRootNode().host;
+      const article = host.closest("article");
+      const target = "viewer" in host.dataset ? videoViewerTarget() : article && mediaTarget(article, idOfArticle(article));
       if (target?.id !== id) {
         button.classList.remove("busy");
         button.repaint();
@@ -1320,8 +1325,29 @@
     own[own.length - 1].after(line, ...items);
   }
 
+  /* The expanded player and its controls can live outside the sidebar article.
+     The URL identifies the open post even when the sidebar is collapsed. */
+  function videoViewerTarget() {
+    const id = location.pathname.match(/^\/\w+\/status\/(\d+)\/video\/[1-9]\d*\/?$/)?.[1];
+    if (!id) return null;
+    const dialog = [...document.querySelectorAll('[role="dialog"]')].find(node =>
+      [...node.querySelectorAll("video")].some(video => !video.closest("article")));
+    return { id, article: dialog || null };
+  }
+
   function startButtons() {
+    let viewerHost = null;
     const scan = () => {
+      const viewer = videoViewerTarget();
+      const parent = viewer?.article || document.body;
+      if (viewerHost && (viewerHost.dataset.id !== viewer?.id || viewerHost.parentElement !== parent)) {
+        viewerHost.remove();
+        viewerHost = null;
+      }
+      if (viewer && !viewerHost) {
+        viewerHost = makeHost(viewer.id, null, null);
+        parent.append(viewerHost);
+      }
       for (const article of document.querySelectorAll("article")) {
         const bar = barOf(article);
         if (!bar) continue;
@@ -1350,10 +1376,12 @@
     };
     const observer = new MutationObserver(queue);
     observer.observe(document.body, { childList: true, subtree: true });
+    window.addEventListener("popstate", queue);
     scan();
     return {
       stop() {
         observer.disconnect();
+        window.removeEventListener("popstate", queue);
         for (const host of document.querySelectorAll(HOST_TAG)) if (!("panel" in host.dataset)) host.remove();
       },
     };
@@ -1655,7 +1683,7 @@
   }
 
   /* Exposed for smoke-test.js only. */
-  if (page.__xDownloaderTest) page.__xDownloaderTest({ fromApi, fromEmbed, fromPlayer, downloadPost, collectText, posts, mediaOf, fileBase, embedToken, idOfArticle, mediaTarget,
+  if (page.__xDownloaderTest) page.__xDownloaderTest({ fromApi, fromEmbed, fromPlayer, downloadPost, collectText, posts, mediaOf, fileBase, embedToken, idOfArticle, mediaTarget, videoViewerTarget,
     shared, downloadAll, postDone, bottomCursor, isDownloaded, markDownloaded, downloadLines, forgetDownload });
 
   try {

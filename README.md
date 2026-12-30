@@ -12,7 +12,8 @@ media in batches on x.com.
 ## Save a post
 
 Click the download button after **Share** in the action bar. It appears in timelines,
-profiles, search results and individual posts. One click saves every media item.
+profiles, search results and individual posts. In the expanded video viewer, use the
+download button next to **Close** at the top left. One click saves every media item.
 If a post has no media of its own, the button saves media from the quoted post.
 
 - Photos use the original-size URL (`name=orig`).
