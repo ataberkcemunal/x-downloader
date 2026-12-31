@@ -3,6 +3,12 @@
 Save photos, videos and animated GIFs from individual posts or download a profile’s
 media in batches on x.com.
 
+<p align="center">
+  <img src="assets/preview.png" width="100%" alt="x download history with sample posts and search">
+</p>
+
+**Download history.** Review saved posts and reopen the originals. The panel shows fictional posts and accounts.
+
 ## Install
 
 1. Install [Tampermonkey](https://www.tampermonkey.net/).
