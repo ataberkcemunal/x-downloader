@@ -3,15 +3,6 @@
 Save photos, videos and animated GIFs from individual posts or download a profile’s
 media in batches on x.com.
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/x-timeline-dark.webp">
-    <img src="assets/x-timeline-light.webp" width="100%" alt="X Downloader buttons on media posts (blue when saved), Media tab batch download menu, and floating batch progress panel">
-  </picture>
-</p>
-
-**On X.** One-click post download buttons after Share (blue once saved), batch **Download all / photos / videos** items inside the profile **Media** menu, and a live progress panel saving directly to an account folder. Shown with synthetic sample posts.
-
 ## Install
 
 1. Install [Tampermonkey](https://www.tampermonkey.net/).
@@ -21,8 +12,8 @@ media in batches on x.com.
 ## Save a post
 
 Click the download button after **Share** in the action bar. It appears in timelines,
-profiles, search results and individual posts. In the expanded video viewer, use the
-download button next to **Close** at the top left. One click saves every media item.
+profiles, search results and individual posts. In the expanded photo or video viewer, use the
+download button at the top right of the viewer, to the left of the sidebar toggle. One click saves every media item.
 If a post has no media of its own, the button saves media from the quoted post.
 
 - Photos use the original-size URL (`name=orig`).
