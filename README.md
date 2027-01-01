@@ -4,10 +4,13 @@ Save photos, videos and animated GIFs from individual posts or download a profil
 media in batches on x.com.
 
 <p align="center">
-  <img src="assets/preview.png" width="100%" alt="x download history with sample posts and search">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/x-timeline-dark.webp">
+    <img src="assets/x-timeline-light.webp" width="100%" alt="X Downloader buttons on media posts (blue when saved), Media tab batch download menu, and floating batch progress panel">
+  </picture>
 </p>
 
-**Download history.** Review saved posts and reopen the originals. The panel shows fictional posts and accounts.
+**On X.** One-click post download buttons after Share (blue once saved), batch **Download all / photos / videos** items inside the profile **Media** menu, and a live progress panel saving directly to an account folder. Shown with synthetic sample posts.
 
 ## Install
 
