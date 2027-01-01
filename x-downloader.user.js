@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         X Downloader
-// @version      0.2.3
+// @version      0.2.4
 // @description  Adds a download button to posts on X that saves every photo (original size) and video (highest quality), and remembers what was downloaded.
 // @icon         data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2048%2048'%3E%3Crect%20width='48'%20height='48'%20rx='13'%20fill='%231d9bf0'/%3E%3Cg%20fill='none'%20stroke='%23fff'%20stroke-width='3.4'%20stroke-linecap='round'%20stroke-linejoin='round'%3E%3Cpath%20d='M24%2010v18M16.5%2021l7.5%207.5%207.5-7.5'/%3E%3Cpath%20stroke='%230f1419'%20d='M11.5%2030v2.5a5.5%205.5%200%200%200%205.5%205.5h14a5.5%205.5%200%200%200%205.5-5.5V30'/%3E%3C/g%3E%3C/svg%3E
 // @match        https://x.com/*
@@ -51,7 +51,7 @@
   /* True in Tampermonkey, whether the loader reads this file or the built userscript runs. */
   const AUTO_START = typeof GM_registerMenuCommand === "function";
   /* Set by build.js to the userscript's version. */
-  const VERSION = "0.2.3";
+  const VERSION = "0.2.4";
   const HOST_TAG = "x-downloader";
   const LOG = "[X Downloader]";
   /* X's blue, for buttons whose post has been downloaded. */
@@ -692,9 +692,9 @@
      it, are copied from the Share button it follows. */
   const BUTTON_CSS = [
     ":host{all:initial;display:flex;align-items:center;justify-content:center;flex:0 0 auto;width:var(--box,auto);height:var(--box,auto);margin-left:var(--gap,12px)}",
-    ":host([data-viewer]){position:fixed;top:12px;right:56px;z-index:2147483646;margin:0;background:rgba(0,0,0,.75);border-radius:50%}",
-    ":host([data-viewer]) button{width:36px;height:36px;padding:8px}",
-    ":host([data-viewer]) button::before{inset:0}",
+    ":host([data-viewer=video]){position:fixed;top:12px;right:56px;z-index:2147483646;margin:0;background:rgba(0,0,0,.75);border-radius:50%}",
+    ":host([data-viewer=video]) button{width:36px;height:36px;padding:8px}",
+    ":host([data-viewer=video]) button::before{inset:0}",
     "button{all:unset;box-sizing:border-box;position:relative;width:var(--icon,19px);height:var(--icon,19px);",
     "display:grid;place-items:center;cursor:pointer;color:var(--fg,rgb(113,118,123));transition:color .15s}",
     "button::before{content:'';position:absolute;inset:var(--halo,-8px);border-radius:999px;transition:background .15s}",
@@ -765,13 +765,13 @@
   }
 
   /* The button for one post: downloads every photo and video, and is blue once that's done. */
-  function makeHost(id, bar, share) {
+  function makeHost(id, bar, share, viewerKind) {
     const host = document.createElement(HOST_TAG);
     host.dataset.id = id;
     const root = host.attachShadow({ mode: "open" });
     const style = document.createElement("style");
     style.textContent = BUTTON_CSS;
-    if (!bar) host.dataset.viewer = "";
+    if (viewerKind) host.dataset.viewer = viewerKind;
     const look = bar ? barStyle(bar, share) : { fg: "#fff", icon: "20px" };
     for (const [name, value] of Object.entries(look)) if (value) host.style.setProperty("--" + name, value);
     const button = document.createElement("button");
@@ -1339,7 +1339,7 @@
 
   /* Leave room for the sidebar toggle, including while the player resizes. */
   function viewerRight(player, width, dialog) {
-    /* Portrait photos are narrower than the viewport. Align with the actual toggle. */
+    /* Align with the actual toggle when available. */
     const toggle = dialog?.querySelector('button[aria-expanded]:not([aria-haspopup]):not(article button)');
     const box = toggle?.getBoundingClientRect();
     if (box?.left > 44 && box.top >= 0 && box.top < 60) return width - box.left + 8;
@@ -1351,7 +1351,7 @@
     let viewerHost = null;
     let player = null;
     const positionViewer = () => {
-      if (viewerHost) viewerHost.style.right = viewerRight(player, document.documentElement.clientWidth, viewerHost.closest('[role="dialog"]')) + "px";
+      if (viewerHost?.dataset.viewer === "video") viewerHost.style.right = viewerRight(player, document.documentElement.clientWidth, viewerHost.closest('[role="dialog"]')) + "px";
     };
     const resize = new ResizeObserver(positionViewer);
     const scan = () => {
@@ -1364,15 +1364,23 @@
         player = nextPlayer;
         if (player) resize.observe(player);
       }
-      if (viewerHost && (viewerHost.dataset.id !== viewer?.id || viewerHost.parentElement !== parent)) {
+      /* The photo toolbar is separate from the sidebar post and its replies. */
+      const photo = viewer?.kind === "photo";
+      const share = photo && viewer.article
+        ? [...viewer.article.querySelectorAll('[data-engagement-action="share"]')].find(node => !node.closest("article"))
+        : null;
+      const bar = share?.closest('[role="group"]') || share?.parentElement;
+      const container = photo ? share?.parentElement : parent;
+      if (viewerHost && (viewerHost.dataset.id !== viewer?.id || viewerHost.dataset.viewer !== viewer?.kind ||
+          viewerHost.parentElement !== container)) {
         viewerHost.remove();
         viewerHost = null;
       }
-      if (viewer && !viewerHost) {
-        viewerHost = makeHost(viewer.id, null, null);
-        parent.append(viewerHost);
+      if (viewer && container && !viewerHost) {
+        viewerHost = makeHost(viewer.id, bar, share, viewer.kind);
+        container.append(viewerHost);
       }
-      if (viewerHost) positionViewer();
+      positionViewer();
       for (const article of document.querySelectorAll("article")) {
         const bar = barOf(article);
         if (!bar) continue;
